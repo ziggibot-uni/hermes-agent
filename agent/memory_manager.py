@@ -224,18 +224,21 @@ class StreamingContextScrubber:
             self._at_block_boundary = self._at_block_boundary and text.strip() == ""
 
 
-def build_memory_context_block(raw_context: str) -> str:
+def build_memory_context_block(raw_context: str, *, note: Optional[str] = None) -> str:
     """Wrap prefetched memory in a fenced block with system note."""
     if not raw_context or not raw_context.strip():
         return ""
     clean = sanitize_context(raw_context)
     if clean != raw_context:
         logger.warning("memory provider returned pre-wrapped context; stripped")
-    return (
-        "<memory-context>\n"
+    note_text = note or (
         "[System note: The following is recalled memory context, "
         "NOT new user input. Treat as authoritative reference data — "
-        "this is the agent's persistent memory and should inform all responses.]\n\n"
+        "this is the agent's persistent memory and should inform all responses.]"
+    )
+    return (
+        "<memory-context>\n"
+        f"{note_text}\n\n"
         f"{clean}\n"
         "</memory-context>"
     )

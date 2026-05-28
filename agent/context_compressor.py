@@ -19,6 +19,7 @@ Improvements over v2:
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from typing import Any, Dict, List, Optional
@@ -74,6 +75,30 @@ _IMAGE_TOKEN_ESTIMATE = 1600
 # for tail-cut decisions.
 _IMAGE_CHAR_EQUIVALENT = _IMAGE_TOKEN_ESTIMATE * _CHARS_PER_TOKEN
 _SUMMARY_FAILURE_COOLDOWN_SECONDS = 600
+_LIBBIE_PACKET_HEADER = "[Libbie Working Set]"
+_LIBBIE_FAST_REQUIRED_SECTIONS = (
+    "## Current Focus",
+    "## Open Loops",
+    "## Next Action",
+)
+_LIBBIE_LOW_INFO_VALUES = {
+    "",
+    "none",
+    "none.",
+    "unknown",
+    "unknown.",
+    "n/a",
+    "na",
+    "not available",
+    "not set",
+    "unset",
+    "null",
+    "[]",
+    "- none",
+    "- none.",
+    "- unknown",
+    "- unknown.",
+}
 
 
 def _content_length_for_budget(raw_content: Any) -> int:
@@ -480,6 +505,7 @@ class ContextCompressor(ContextEngine):
         self._last_compression_savings_pct = 100.0
         self._ineffective_compression_count = 0
         self._summary_failure_cooldown_until = 0.0  # transient errors must not block a fresh session
+        self._last_post_compress_tokens = 0
 
     def update_model(
         self,
@@ -497,10 +523,7 @@ class ContextCompressor(ContextEngine):
         self.provider = provider
         self.api_mode = api_mode
         self.context_length = context_length
-        self.threshold_tokens = max(
-            int(context_length * self.threshold_percent),
-            MINIMUM_CONTEXT_LENGTH,
-        )
+        self.threshold_tokens = self._compute_threshold_tokens(context_length)
         # Recalculate token budgets for the new context length so the
         # compressor stays calibrated after a model switch (e.g. 200K → 32K).
         target_tokens = int(self.threshold_tokens * self.summary_target_ratio)
@@ -524,6 +547,7 @@ class ContextCompressor(ContextEngine):
         provider: str = "",
         api_mode: str = "",
         abort_on_summary_failure: bool = False,
+        threshold_tokens_override: int | None = None,
     ):
         self.model = model
         self.base_url = base_url
@@ -531,6 +555,11 @@ class ContextCompressor(ContextEngine):
         self.provider = provider
         self.api_mode = api_mode
         self.threshold_percent = threshold_percent
+        self.threshold_tokens_override = (
+            int(threshold_tokens_override)
+            if threshold_tokens_override is not None and int(threshold_tokens_override) > 0
+            else None
+        )
         self.protect_first_n = protect_first_n
         self.protect_last_n = protect_last_n
         self.summary_target_ratio = max(0.10, min(summary_target_ratio, 0.80))
@@ -550,10 +579,7 @@ class ContextCompressor(ContextEngine):
         # the percentage would suggest a lower value.  This prevents premature
         # compression on large-context models at 50% while keeping the % sane
         # for models right at the minimum.
-        self.threshold_tokens = max(
-            int(self.context_length * threshold_percent),
-            MINIMUM_CONTEXT_LENGTH,
-        )
+        self.threshold_tokens = self._compute_threshold_tokens(self.context_length)
         self.compression_count = 0
 
         # Derive token budgets: ratio is relative to the threshold, not total context
@@ -604,6 +630,33 @@ class ContextCompressor(ContextEngine):
         # succeeded.  Silent recovery would hide the broken config.
         self._last_aux_model_failure_error: Optional[str] = None
         self._last_aux_model_failure_model: Optional[str] = None
+        # Primitive-first fast path: when a Libbie packet already exists in
+        # the transcript, prefer deterministic compaction over an extra LLM
+        # summarization call.
+        self._libbie_fast_compaction_enabled = str(
+            os.environ.get("HERMES_LIBBIE_FAST_COMPACTION", "1")
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        self._libbie_fast_compaction_budget_chars = 6000
+        # Hysteresis guard to prevent immediate re-compress loops near the
+        # threshold after a successful compaction.
+        self._last_post_compress_tokens = 0
+        self._post_compress_hysteresis_tokens = 2048
+        self._post_compress_hysteresis_ratio = 0.05
+
+    def _compute_threshold_tokens(self, context_length: int) -> int:
+        """Return the live compression threshold.
+
+        Default Hermes behaviour floors the threshold at 64K. When the user
+        explicitly asks for a smaller working-set target, honour it via
+        ``threshold_tokens_override`` so compression can fire earlier without
+        changing the historical default for every other session.
+        """
+        if self.threshold_tokens_override is not None:
+            return max(1, min(int(self.threshold_tokens_override), int(context_length)))
+        return max(
+            int(context_length * self.threshold_percent),
+            MINIMUM_CONTEXT_LENGTH,
+        )
 
     def update_from_response(self, usage: Dict[str, Any]):
         """Update tracked token usage from API response."""
@@ -621,6 +674,16 @@ class ContextCompressor(ContextEngine):
         tokens = prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens
         if tokens < self.threshold_tokens:
             return False
+        # Hysteresis: after a successful compaction, wait for enough growth
+        # before compacting again. This avoids repeated compaction churn when
+        # the transcript hovers near the trigger boundary.
+        if self._last_post_compress_tokens > 0:
+            hysteresis = max(
+                self._post_compress_hysteresis_tokens,
+                int(self.threshold_tokens * self._post_compress_hysteresis_ratio),
+            )
+            if tokens < (self._last_post_compress_tokens + hysteresis):
+                return False
         # Anti-thrashing: back off if recent compressions were ineffective
         if self._ineffective_compression_count >= 2:
             if not self.quiet_mode:
@@ -632,6 +695,164 @@ class ContextCompressor(ContextEngine):
                 )
             return False
         return True
+
+    def _extract_latest_libbie_packet(self, messages: List[Dict[str, Any]]) -> str:
+        """Return the newest embedded Libbie working packet, if present.
+
+        The packet can appear inside a normal message body or inside a fenced
+        memory-context injection; we only need the section starting at
+        ``[Libbie Working Set]``.
+        """
+        for msg in reversed(messages or []):
+            text = _content_text_for_contains(msg.get("content"))
+            if not text:
+                continue
+            idx = text.find(_LIBBIE_PACKET_HEADER)
+            if idx < 0:
+                continue
+            packet = text[idx:].strip()
+            # Remove trailing memory-context fence if present.
+            fence_idx = packet.find("</memory-context>")
+            if fence_idx >= 0:
+                packet = packet[:fence_idx].strip()
+            if packet:
+                return packet
+        return ""
+
+    def _format_delta_line(self, msg: Dict[str, Any]) -> str:
+        role = str(msg.get("role") or "unknown")
+        content = _content_text_for_contains(msg.get("content"))
+        content = re.sub(r"\s+", " ", content).strip()
+        if len(content) > 220:
+            content = content[:217] + "..."
+        if role == "assistant" and msg.get("tool_calls"):
+            tool_names: List[str] = []
+            for tc in msg.get("tool_calls") or []:
+                if isinstance(tc, dict):
+                    name = (tc.get("function", {}) or {}).get("name")
+                else:
+                    fn = getattr(tc, "function", None)
+                    name = getattr(fn, "name", None) if fn else None
+                if name:
+                    tool_names.append(str(name))
+            if tool_names:
+                names = ", ".join(tool_names[:4])
+                if len(tool_names) > 4:
+                    names += ", ..."
+                return f"- assistant tool calls: {names}"
+        if role == "tool":
+            tool_id = msg.get("tool_call_id", "")
+            prefix = f"- tool[{tool_id}]" if tool_id else "- tool"
+            return f"{prefix}: {content or '[no text]'}"
+        return f"- {role}: {content or '[no text]'}"
+
+    @staticmethod
+    def _packet_section_map(packet: str) -> Dict[str, str]:
+        """Parse markdown-style packet sections into heading->body map."""
+        out: Dict[str, str] = {}
+        current: Optional[str] = None
+        buf: List[str] = []
+
+        for raw in (packet or "").splitlines():
+            line = raw.rstrip()
+            if line.startswith("## "):
+                if current is not None:
+                    out[current] = "\n".join(buf).strip()
+                current = line.strip()
+                buf = []
+                continue
+            if current is not None:
+                buf.append(line)
+
+        if current is not None:
+            out[current] = "\n".join(buf).strip()
+        return out
+
+    @staticmethod
+    def _low_info_text(value: str) -> bool:
+        compact = re.sub(r"\s+", " ", str(value or "")).strip().lower()
+        return compact in _LIBBIE_LOW_INFO_VALUES
+
+    def _validate_fast_libbie_packet(self, packet: str) -> tuple[bool, str]:
+        """Fail-loud-ish gate for Tier-1 compaction packet quality.
+
+        Returns (ok, reason). Non-ok forces Tier-2 summarization instead of
+        emitting a weak deterministic handoff.
+        """
+        text = (packet or "").strip()
+        if not text:
+            return False, "empty packet"
+        if not text.startswith(_LIBBIE_PACKET_HEADER):
+            return False, "missing packet header"
+
+        sections = self._packet_section_map(text)
+        for heading in _LIBBIE_FAST_REQUIRED_SECTIONS:
+            body = sections.get(heading, "")
+            if not body:
+                return False, f"missing required section: {heading}"
+            if self._low_info_text(body):
+                return False, f"low-information section: {heading}"
+
+        return True, "ok"
+
+    def _build_fast_libbie_summary(
+        self,
+        messages: List[Dict[str, Any]],
+        compress_start: int,
+        compress_end: int,
+        focus_topic: Optional[str] = None,
+    ) -> Optional[str]:
+        """Deterministic, primitive-first summary using the latest Libbie packet.
+
+        This is Tier-1 compaction: no extra LLM call. It keeps compaction fast
+        when Libbie already provides a structured working packet.
+        """
+        if not self._libbie_fast_compaction_enabled:
+            return None
+        packet = self._extract_latest_libbie_packet(messages)
+        if not packet:
+            return None
+
+        ok, reason = self._validate_fast_libbie_packet(packet)
+        if not ok:
+            if not self.quiet_mode:
+                logger.warning(
+                    "Skipping Tier-1 Libbie fast compaction: %s. Falling back to LLM summary.",
+                    reason,
+                )
+            return None
+
+        packet = packet[: self._libbie_fast_compaction_budget_chars].strip()
+        # Keep a tiny delta slice from the region being compacted so the next
+        # turn has immediate recency without replaying the full middle window.
+        recent_delta = messages[max(compress_start, compress_end - 6):compress_end]
+        delta_lines = [self._format_delta_line(m) for m in recent_delta]
+        last_user = ""
+        for m in reversed(messages):
+            if m.get("role") == "user":
+                last_user = _content_text_for_contains(m.get("content")).strip()
+                if len(last_user) > 300:
+                    last_user = last_user[:297] + "..."
+                if last_user:
+                    break
+
+        body = [
+            "## Active Task",
+            last_user or "None.",
+            "",
+        ]
+        if focus_topic:
+            body.extend(["## Focus Topic", focus_topic.strip(), ""])
+        body.extend(
+            [
+                "## Libbie Primitive State",
+                packet,
+                "",
+                "## Recent Delta",
+                "\n".join(delta_lines) if delta_lines else "- none",
+            ]
+        )
+        return self._with_summary_prefix("\n".join(body).strip())
 
     # ------------------------------------------------------------------
     # Tool output pruning (cheap pre-pass, no LLM call)
@@ -1601,7 +1822,15 @@ The user has requested that this compaction PRIORITISE preserving all informatio
             )
 
         # Phase 3: Generate structured summary
-        summary = self._generate_summary(turns_to_summarize, focus_topic=focus_topic)
+        summary = self._build_fast_libbie_summary(
+            messages,
+            compress_start,
+            compress_end,
+            focus_topic=focus_topic,
+        )
+        if not summary:
+            # Tier-2 fallback: full LLM summarization.
+            summary = self._generate_summary(turns_to_summarize, focus_topic=focus_topic)
 
         # If summary generation failed, behavior splits on
         # ``abort_on_summary_failure`` (config: compression.abort_on_summary_failure):
@@ -1726,6 +1955,7 @@ The user has requested that this compaction PRIORITISE preserving all informatio
         compressed = _strip_historical_media(compressed)
 
         new_estimate = estimate_messages_tokens_rough(compressed)
+        self._last_post_compress_tokens = new_estimate
         saved_estimate = display_tokens - new_estimate
 
         # Anti-thrashing: track compression effectiveness

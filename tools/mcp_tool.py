@@ -2839,9 +2839,16 @@ def _convert_mcp_schema(server_name: str, mcp_tool) -> dict:
     """
     safe_tool_name = sanitize_mcp_name_component(mcp_tool.name)
     safe_server_name = sanitize_mcp_name_component(server_name)
-    prefixed_name = f"mcp_{safe_server_name}_{safe_tool_name}"
+
+    # Libbie exception: expose native names (lazy_* / libbie_*) directly so
+    # small local models don't have to emit long mcp_<server>_<tool> prefixes.
+    if safe_server_name == "libbie":
+        exported_name = safe_tool_name
+    else:
+        exported_name = f"mcp_{safe_server_name}_{safe_tool_name}"
+
     return {
-        "name": prefixed_name,
+        "name": exported_name,
         "description": mcp_tool.description or f"MCP tool {mcp_tool.name} from {server_name}",
         "parameters": _normalize_mcp_input_schema(getattr(mcp_tool, "inputSchema", None)),
     }

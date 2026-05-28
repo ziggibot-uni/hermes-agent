@@ -3,7 +3,11 @@
 import pytest
 from unittest.mock import patch, MagicMock
 
-from agent.context_compressor import ContextCompressor, SUMMARY_PREFIX
+from agent.context_compressor import (
+    ContextCompressor,
+    SUMMARY_PREFIX,
+    _LIBBIE_PACKET_HEADER,
+)
 
 
 @pytest.fixture()
@@ -37,6 +41,121 @@ class TestShouldCompress:
         assert compressor.should_compress(prompt_tokens=90000) is True
         assert compressor.should_compress(prompt_tokens=50000) is False
 
+
+
+class TestLibbieFastCompaction:
+    def test_uses_libbie_packet_without_llm_summary_call(self):
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(
+                model="test/model",
+                threshold_percent=0.85,
+                protect_first_n=1,
+                protect_last_n=2,
+                quiet_mode=True,
+            )
+
+        messages = [
+            {"role": "system", "content": "sys"},
+            {
+                "role": "user",
+                "content": (
+                    "<memory-context>\n"
+                    "[Libbie Working Set]\n"
+                    "## Current Focus\n"
+                    "fast deterministic compaction\n"
+                    "## Open Loops\n"
+                    "wire continuity checks\n"
+                    "## Next Action\n"
+                    "implement fast path\n"
+                    "</memory-context>"
+                ),
+            },
+            {"role": "assistant", "content": "ack"},
+            {"role": "user", "content": "please proceed"},
+            {"role": "assistant", "content": "working"},
+            {"role": "tool", "tool_call_id": "x1", "content": "tool output"},
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": "continue"},
+        ]
+
+        with patch("agent.context_compressor.call_llm", side_effect=AssertionError("LLM summary should not be called")):
+            out = c.compress(messages, current_tokens=90000)
+
+        combined = "\n".join(str(m.get("content", "")) for m in out)
+        assert "## Libbie Primitive State" in combined
+        assert "[Libbie Working Set]" in combined
+        assert c.compression_count == 1
+
+    def test_fast_path_rejects_missing_required_section_and_falls_back(self):
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(
+                model="test/model",
+                threshold_percent=0.85,
+                protect_first_n=1,
+                protect_last_n=2,
+                quiet_mode=True,
+            )
+
+        messages = [
+            {"role": "system", "content": "sys"},
+            {
+                "role": "user",
+                "content": (
+                    f"{_LIBBIE_PACKET_HEADER}\n"
+                    "## Current Focus\n"
+                    "ship compaction\n"
+                    "## Next Action\n"
+                    "finish verifier\n"
+                ),
+            },
+            {"role": "assistant", "content": "ack"},
+            {"role": "user", "content": "continue"},
+            {"role": "assistant", "content": "working"},
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": "go"},
+        ]
+
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "## Active Task\ncontinue\n\n## Goal\nship it"
+
+        with patch("agent.context_compressor.call_llm", return_value=mock_response) as mock_call:
+            out = c.compress(messages, current_tokens=90000)
+
+        assert mock_call.call_count == 1
+        combined = "\n".join(str(m.get("content", "")) for m in out)
+        assert "## Libbie Primitive State" not in combined
+        assert c.compression_count == 1
+
+    def test_fast_path_rejects_low_information_required_section(self):
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(
+                model="test/model",
+                threshold_percent=0.85,
+                protect_first_n=1,
+                protect_last_n=2,
+                quiet_mode=True,
+            )
+
+        packet = (
+            f"{_LIBBIE_PACKET_HEADER}\n"
+            "## Current Focus\n"
+            "unknown\n"
+            "## Open Loops\n"
+            "- refine parser\n"
+            "## Next Action\n"
+            "patch validation\n"
+        )
+
+        ok, reason = c._validate_fast_libbie_packet(packet)
+        assert ok is False
+        assert "low-information section" in reason
+
+    def test_hysteresis_blocks_immediate_recompress(self, compressor):
+        compressor._last_post_compress_tokens = 84000
+        # threshold=85k, hysteresis=max(2048, 4,250)=4,250 => gate at 88,250
+        assert compressor.should_compress(prompt_tokens=87000) is False
+        assert compressor.should_compress(prompt_tokens=89000) is True
 
 
 class TestUpdateFromResponse:

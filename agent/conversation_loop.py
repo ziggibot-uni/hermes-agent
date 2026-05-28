@@ -828,7 +828,15 @@ def run_conversation(
             if idx == current_turn_user_idx and msg.get("role") == "user":
                 _injections = []
                 if _ext_prefetch_cache:
-                    _fenced = build_memory_context_block(_ext_prefetch_cache)
+                    _fenced = build_memory_context_block(
+                        _ext_prefetch_cache,
+                        note=(
+                            "[System note: The following is Libbie prethought and durable "
+                            "memory context, NOT new user input. Treat it like prior formed "
+                            "thoughts and authoritative continuity state for this turn. Use it "
+                            "to stay coherent, focused, and aligned with the active thread.]"
+                        ),
+                    )
                     if _fenced:
                         _injections.append(_fenced)
                 if _plugin_user_context:
@@ -3575,21 +3583,20 @@ def run_conversation(
                 # a session can grow unbounded after disconnects because
                 # should_compress(0) never fires.  (#2153)
                 _compressor = agent.context_compressor
-                if _compressor.last_prompt_tokens > 0:
-                    # Only use prompt_tokens — completion/reasoning
-                    # tokens don't consume context window space.
-                    # Thinking models (GLM-5.1, QwQ, DeepSeek R1)
-                    # inflate completion_tokens with reasoning,
-                    # causing premature compression.  (#12026)
-                    _real_tokens = _compressor.last_prompt_tokens
-                else:
-                    # Include tool schemas — with 50+ tools enabled
-                    # these add 20-30K tokens the messages-only
-                    # estimate misses, which can skip compression
-                    # past the configured threshold (#14695).
-                    _real_tokens = estimate_request_tokens_rough(
-                        messages, tools=agent.tools or None
-                    )
+                # Always re-estimate with the current message list so that
+                # large tool results added since the last API call are
+                # counted.  last_prompt_tokens reflects the previous turn —
+                # it misses any content appended during tool execution.
+                # Take the max so we never compress less eagerly than the
+                # last measured count (protects against underestimation on
+                # models that inflate completion_tokens with reasoning tokens
+                # like QwQ / DeepSeek R1).
+                _fresh_estimate = estimate_request_tokens_rough(
+                    messages,
+                    system_prompt=active_system_prompt or "",
+                    tools=agent.tools or None,
+                )
+                _real_tokens = max(_compressor.last_prompt_tokens, _fresh_estimate)
 
                 if agent.compression_enabled and _compressor.should_compress(_real_tokens):
                     agent._safe_print("  ⟳ compacting context…")

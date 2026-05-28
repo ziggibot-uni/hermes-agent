@@ -1206,6 +1206,9 @@ def init_agent(
     _compression_cfg = _agent_cfg.get("compression", {})
     if not isinstance(_compression_cfg, dict):
         _compression_cfg = {}
+    _context_cfg = _agent_cfg.get("context", {})
+    if not isinstance(_context_cfg, dict):
+        _context_cfg = {}
     compression_threshold = float(_compression_cfg.get("threshold", 0.50))
     try:
         from agent.auxiliary_client import _compression_threshold_for_model as _cthresh_fn
@@ -1217,6 +1220,14 @@ def init_agent(
     compression_enabled = str(_compression_cfg.get("enabled", True)).lower() in {"true", "1", "yes"}
     compression_target_ratio = float(_compression_cfg.get("target_ratio", 0.20))
     compression_protect_last = int(_compression_cfg.get("protect_last_n", 20))
+    compression_threshold_tokens_override = _context_cfg.get("target_tokens")
+    if compression_threshold_tokens_override is not None:
+        try:
+            compression_threshold_tokens_override = int(compression_threshold_tokens_override)
+            if compression_threshold_tokens_override <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            compression_threshold_tokens_override = None
     # protect_first_n is the number of non-system messages to protect at
     # the head, in addition to the system prompt (which is always
     # implicitly protected by the compressor).  Floor at 0 — a value of
@@ -1446,6 +1457,7 @@ def init_agent(
             provider=agent.provider,
             api_mode=agent.api_mode,
             abort_on_summary_failure=compression_abort_on_summary_failure,
+            threshold_tokens_override=compression_threshold_tokens_override,
         )
     agent.compression_enabled = compression_enabled
 
